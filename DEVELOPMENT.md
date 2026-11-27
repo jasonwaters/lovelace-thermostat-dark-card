@@ -46,6 +46,12 @@ npm run preview
 
 The demo lets you test all card options without Home Assistant — skin, HVAC state, temperatures, dual mode, presets, and more. Useful for quick visual testing during development.
 
+The dial never changes its own setpoint properties. It fires `temperature-changed` and keeps
+showing the user's value only while edit mode is open; after that it shows whatever its
+properties say. The card answers the event with a `climate.set_temperature` call and Home
+Assistant reports the new state back. The demo plays Home Assistant's part by writing the value
+back to the dial, so anything else that hosts a bare `<thermostat-dial>` needs to do the same.
+
 It drives two independent layers: the **Home Assistant theme** (light/dark, which sets
 the page background and the CSS variables the card reads) and the **card skin**
 (which sets how the dial draws itself).

@@ -6,8 +6,11 @@ import {
   type PropertyValues,
   type TemplateResult,
 } from 'lit';
-import { customElement, property, state } from 'lit/decorators.js';
+import { customElement, property, query, state } from 'lit/decorators.js';
+import { keyed } from 'lit/directives/keyed.js';
 import { DEFAULT_CONFIG } from '../const';
+import type { ThermostatDial } from '../dial/dial';
+import type { TemperatureChange } from '../dial/dial-interaction';
 import type { HomeAssistant } from '../ha-types';
 import { hasEntityChanged } from '../ha-types';
 import { localize } from '../localize/index';
@@ -15,10 +18,16 @@ import { AUTO_SKIN, getAvailableSkins, isSkinName } from '../skins/index';
 import type { HvacAction, ThermostatCardConfig } from '../types';
 import '../dial/dial';
 
+type SetTemperatureData = TemperatureChange & { entity_id: string };
+
 @customElement('thermostat-dark-card')
 export class ThermostatDarkCard extends LitElement {
   @property({ attribute: false }) public hass!: HomeAssistant;
   @state() private _config!: ThermostatCardConfig;
+  @query('thermostat-dial') private _dial?: ThermostatDial;
+  /** The newest change waiting to be sent while an earlier call is in flight. */
+  private _queuedChange: SetTemperatureData | null = null;
+  private _sending = false;
 
   public static getConfigForm() {
     return {
@@ -139,7 +148,10 @@ export class ThermostatDarkCard extends LitElement {
     return html`
       <ha-card>
         ${name ? html`<div class="card-title">${name}</div>` : ''}
-        <thermostat-dial
+        ${keyed(
+          // A fresh dial per entity, so an edit never carries over to another thermostat.
+          this._config.entity,
+          html`<thermostat-dial
           .current_temperature=${currentTemp}
           .temperature=${temperature}
           .target_temp_low=${targetTempLow}
@@ -167,26 +179,39 @@ export class ThermostatDarkCard extends LitElement {
           @temperature-changed=${this._handleTemperatureChanged}
           @toggle=${this._handleToggle}
           @more-info=${this._handleMoreInfo}
-        ></thermostat-dial>
+        ></thermostat-dial>`,
+        )}
       </ha-card>
     `;
   }
 
-  private _handleTemperatureChanged(e: CustomEvent): void {
-    const detail = e.detail;
+  private _handleTemperatureChanged(e: CustomEvent<TemperatureChange>): void {
+    this._queuedChange = { entity_id: this._config.entity, ...e.detail };
+    if (!this._sending) void this._sendQueuedChanges();
+  }
 
-    if (detail.temperature !== undefined) {
-      this.hass.callService('climate', 'set_temperature', {
-        entity_id: this._config.entity,
-        temperature: detail.temperature,
-      });
-    } else if (detail.target_temp_low !== undefined) {
-      this.hass.callService('climate', 'set_temperature', {
-        entity_id: this._config.entity,
-        target_temp_low: detail.target_temp_low,
-        target_temp_high: detail.target_temp_high,
-      });
+  /**
+   * Send setpoint changes to Home Assistant one call at a time.
+   *
+   * Waiting for each call keeps them in the order the user made them, and
+   * taps made while a call is in flight collapse into a single newest call.
+   * This runs on promises rather than DOM events, so it finishes even after
+   * the card has been taken off the page.
+   */
+  private async _sendQueuedChanges(): Promise<void> {
+    this._sending = true;
+    while (this._queuedChange) {
+      const change = this._queuedChange;
+      this._queuedChange = null;
+      try {
+        await this.hass.callService('climate', 'set_temperature', change);
+      } catch {
+        // Home Assistant has already told the user why the call failed. Stop
+        // showing the rejected value, unless a newer change is on its way.
+        if (!this._queuedChange) this._dial?.cancelEditing();
+      }
     }
+    this._sending = false;
   }
 
   private _handleToggle(): void {

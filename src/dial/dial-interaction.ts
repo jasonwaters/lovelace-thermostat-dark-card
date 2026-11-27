@@ -1,18 +1,47 @@
 import type { ReactiveController, ReactiveControllerHost } from 'lit';
+import { clamp } from './svg-utils';
 
-export interface InteractionHost extends ReactiveControllerHost {
-  editing: boolean;
+/** The setpoints of a climate entity, named as Home Assistant names them. */
+export interface Setpoints {
   temperature: number | null;
   target_temp_low: number | null;
   target_temp_high: number | null;
+}
+
+/** The detail of the `temperature-changed` event: what to send to `climate.set_temperature`. */
+export type TemperatureChange =
+  | { temperature: number | null }
+  | { target_temp_low: number | null; target_temp_high: number | null };
+
+export type Direction = 1 | -1;
+
+export interface InteractionHost extends ReactiveControllerHost, Setpoints {
+  editing: boolean;
   min_temp: number;
   max_temp: number;
   target_temp_step: number;
   idle_zone: number;
   pending: number;
-  dual: boolean;
   dispatchEvent(event: Event): boolean;
-  requestUpdate(): void;
+}
+
+const MS_PER_SECOND = 1000;
+
+export function isDual(setpoints: Setpoints): boolean {
+  return setpoints.target_temp_low !== null && setpoints.target_temp_high !== null;
+}
+
+function sameSetpoints(a: Setpoints, b: Setpoints): boolean {
+  return (
+    a.temperature === b.temperature &&
+    a.target_temp_low === b.target_temp_low &&
+    a.target_temp_high === b.target_temp_high
+  );
+}
+
+/** Copy the setpoints out of `source` (the host's are accessors, which a spread would skip). */
+function copySetpoints({ temperature, target_temp_low, target_temp_high }: Setpoints): Setpoints {
+  return { temperature, target_temp_low, target_temp_high };
 }
 
 /**
@@ -20,125 +49,202 @@ export interface InteractionHost extends ReactiveControllerHost {
  *
  * Flow:
  * 1. User taps the dial → enters editing mode
- * 2. User taps chevrons to adjust temperature
- * 3. After `pending` seconds of inactivity → exits editing, fires change event
+ * 2. Each arrow tap, and each finished drag on the ring, that changes a
+ *    setpoint fires `temperature-changed` right away
+ * 3. After `pending` seconds without interaction → leaves editing mode
+ *
+ * The user's setpoints are kept in a draft, apart from the entity's. While
+ * editing, the dial draws the draft, so a late state update from Home
+ * Assistant cannot undo a newer tap. Leaving editing mode drops the draft and
+ * the dial shows what Home Assistant reports again.
+ *
+ * Changes are sent while the gesture happens, never from a timer, so there is
+ * nothing left to send when the dial is removed from the page.
  */
 export class DialInteractionController implements ReactiveController {
   private _host: InteractionHost;
   private _timeout: number | undefined;
+  /** The setpoints the user has chosen in this edit, or null if unchanged. */
+  private _draft: Setpoints | null = null;
+  /** The draft when the current drag began, to compare against or restore. */
+  private _draftBeforeDrag: Setpoints | null = null;
+  private _dragging = false;
 
   constructor(host: InteractionHost) {
     this._host = host;
     host.addController(this);
   }
 
+  /** The setpoints to draw: the user's while they are editing, otherwise the entity's. */
+  get setpoints(): Setpoints {
+    return this._draft ?? this._host;
+  }
+
+  get dragging(): boolean {
+    return this._dragging;
+  }
+
   hostDisconnected(): void {
-    this._clearTimeout();
+    this.exitEditMode();
   }
 
   /** Enter editing mode and start the pending timer. */
   enterEditMode(): void {
     this._host.editing = true;
     this._host.requestUpdate();
-    this._resetTimer();
+    this._restartTimer();
   }
 
-  /** Pause the pending timer (e.g., during drag). */
-  pauseTimer(): void {
+  /** Leave editing mode and show the entity's setpoints again. Sends nothing. */
+  exitEditMode(): void {
     this._clearTimeout();
-  }
-
-  /** Resume the pending timer (e.g., after drag ends). */
-  resumeTimer(): void {
-    this._resetTimer();
+    this._draft = null;
+    this._draftBeforeDrag = null;
+    this._dragging = false;
+    this._host.editing = false;
+    this._host.requestUpdate();
   }
 
   /** Adjust single target temperature. */
-  adjustTarget(direction: 1 | -1): void {
-    const host = this._host;
-    if (!host.editing) {
-      this.enterEditMode();
-      return;
-    }
-
-    let temp = (host.temperature ?? host.min_temp) + direction * host.target_temp_step;
-    temp = Math.min(Math.max(temp, host.min_temp), host.max_temp);
-    host.temperature = temp;
-    host.requestUpdate();
-    this._resetTimer();
+  adjustTarget(direction: Direction): void {
+    this._adjust((current) => {
+      const temperature = (current.temperature ?? this._host.min_temp) + this._step(direction);
+      return this._withTarget(current, temperature);
+    });
   }
 
   /** Adjust low setpoint (dual mode). */
-  adjustLow(direction: 1 | -1): void {
-    const host = this._host;
-    if (!host.editing) {
-      this.enterEditMode();
-      return;
-    }
-
-    let temp = (host.target_temp_low ?? host.min_temp) + direction * host.target_temp_step;
-    const maxAllowed = (host.target_temp_high ?? host.max_temp) - host.idle_zone;
-    temp = Math.min(Math.max(temp, host.min_temp), maxAllowed);
-    host.target_temp_low = temp;
-    host.requestUpdate();
-    this._resetTimer();
+  adjustLow(direction: Direction): void {
+    this._adjust((current) => {
+      const low = (current.target_temp_low ?? this._host.min_temp) + this._step(direction);
+      return this._withLow(current, low);
+    });
   }
 
   /** Adjust high setpoint (dual mode). */
-  adjustHigh(direction: 1 | -1): void {
-    const host = this._host;
-    if (!host.editing) {
+  adjustHigh(direction: Direction): void {
+    this._adjust((current) => {
+      const high = (current.target_temp_high ?? this._host.max_temp) + this._step(direction);
+      return this._withHigh(current, high);
+    });
+  }
+
+  /** Start a drag on the ring. Editing stays open until the drag ends. */
+  beginDrag(): void {
+    this._clearTimeout();
+    this._draftBeforeDrag = this._draft;
+    this._dragging = true;
+  }
+
+  /** Move the setpoint nearest to `temperature` there. Sent when the drag ends. */
+  dragTo(temperature: number): void {
+    if (!this._dragging) return;
+    const current = copySetpoints(this.setpoints);
+    this._setDraft(
+      isDual(current)
+        ? this._withNearestOfRange(current, temperature)
+        : this._withTarget(current, temperature),
+    );
+  }
+
+  /** Finish a drag: send where it ended, if that is a change. */
+  endDrag(): void {
+    if (!this._dragging) return;
+    const before = this._draftBeforeDrag ?? this._host;
+    this._dragging = false;
+    if (this._draft && !sameSetpoints(this._draft, before)) {
+      this._submit(this._draft);
+    }
+    this._restartTimer();
+  }
+
+  /** Abandon a drag: put the setpoints back where the drag found them. */
+  cancelDrag(): void {
+    if (!this._dragging) return;
+    this._dragging = false;
+    this._draft = this._draftBeforeDrag;
+    this._host.requestUpdate();
+    this._restartTimer();
+  }
+
+  private _adjust(change: (current: Setpoints) => Setpoints): void {
+    if (!this._host.editing) {
       this.enterEditMode();
       return;
     }
-
-    let temp = (host.target_temp_high ?? host.max_temp) + direction * host.target_temp_step;
-    const minAllowed = (host.target_temp_low ?? host.min_temp) + host.idle_zone;
-    temp = Math.min(Math.max(temp, minAllowed), host.max_temp);
-    host.target_temp_high = temp;
-    host.requestUpdate();
-    this._resetTimer();
+    this._restartTimer();
+    const current = copySetpoints(this.setpoints);
+    const next = change(current);
+    if (sameSetpoints(next, current)) return;
+    this._setDraft(next);
+    this._submit(next);
   }
 
-  private _resetTimer(): void {
+  private _step(direction: Direction): number {
+    return direction * this._host.target_temp_step;
+  }
+
+  private _withTarget(current: Setpoints, temperature: number): Setpoints {
+    const { min_temp, max_temp } = this._host;
+    return { ...current, temperature: clamp(temperature, min_temp, max_temp) };
+  }
+
+  /** Low may not come closer to high than the idle zone. */
+  private _withLow(current: Setpoints, low: number): Setpoints {
+    const { min_temp, max_temp, idle_zone } = this._host;
+    const maxAllowed = (current.target_temp_high ?? max_temp) - idle_zone;
+    return { ...current, target_temp_low: clamp(low, min_temp, maxAllowed) };
+  }
+
+  /** High may not come closer to low than the idle zone. */
+  private _withHigh(current: Setpoints, high: number): Setpoints {
+    const { min_temp, max_temp, idle_zone } = this._host;
+    const minAllowed = (current.target_temp_low ?? min_temp) + idle_zone;
+    return { ...current, target_temp_high: clamp(high, minAllowed, max_temp) };
+  }
+
+  private _withNearestOfRange(current: Setpoints, temperature: number): Setpoints {
+    const { min_temp, max_temp } = this._host;
+    const distanceToLow = Math.abs(temperature - (current.target_temp_low ?? min_temp));
+    const distanceToHigh = Math.abs(temperature - (current.target_temp_high ?? max_temp));
+    return distanceToLow < distanceToHigh
+      ? this._withLow(current, temperature)
+      : this._withHigh(current, temperature);
+  }
+
+  private _setDraft(next: Setpoints): void {
+    this._draft = next;
+    this._host.requestUpdate();
+  }
+
+  private _submit(setpoints: Setpoints): void {
+    const detail: TemperatureChange = isDual(setpoints)
+      ? {
+          target_temp_low: setpoints.target_temp_low,
+          target_temp_high: setpoints.target_temp_high,
+        }
+      : { temperature: setpoints.temperature };
+    this._host.dispatchEvent(
+      new CustomEvent<TemperatureChange>('temperature-changed', {
+        bubbles: true,
+        composed: true,
+        detail,
+      }),
+    );
+  }
+
+  private _restartTimer(): void {
     this._clearTimeout();
-    this._timeout = window.setTimeout(() => {
-      this._commitAndExit();
-    }, this._host.pending * 1000);
+    this._timeout = window.setTimeout(
+      () => this.exitEditMode(),
+      this._host.pending * MS_PER_SECOND,
+    );
   }
 
   private _clearTimeout(): void {
     if (this._timeout !== undefined) {
       window.clearTimeout(this._timeout);
       this._timeout = undefined;
-    }
-  }
-
-  private _commitAndExit(): void {
-    const host = this._host;
-    host.editing = false;
-    host.requestUpdate();
-
-    // Fire the appropriate change event
-    if (host.dual) {
-      host.dispatchEvent(
-        new CustomEvent('temperature-changed', {
-          bubbles: true,
-          composed: true,
-          detail: {
-            target_temp_low: host.target_temp_low,
-            target_temp_high: host.target_temp_high,
-          },
-        }),
-      );
-    } else {
-      host.dispatchEvent(
-        new CustomEvent('temperature-changed', {
-          bubbles: true,
-          composed: true,
-          detail: { temperature: host.temperature },
-        }),
-      );
     }
   }
 }

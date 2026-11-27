@@ -87,6 +87,16 @@ entity: climate.living_room
 The chevrons are the primary control on small screens. Their touch targets grow automatically as
 the card gets narrower, so they stay large enough to hit with a finger.
 
+### When a change reaches Home Assistant
+
+Each arrow tap that changes the setpoint is sent to Home Assistant straight away. A drag on the ring
+is sent once, when you lift your finger. You can leave the page right after a change and it is kept.
+Opening edit mode and letting it close again sends nothing.
+
+The dial stays in edit mode for `pending` seconds after your last touch. Until it closes, it shows the
+setpoint you chose. Once it closes, it shows the setpoint Home Assistant reports. If Home Assistant
+rejects a change, the dial goes back to the real setpoint straight away.
+
 ## Temperature display
 
 The dial shows temperatures with the precision of the thermostat's step: whole degrees when the
@@ -115,7 +125,7 @@ These are available in the visual card editor:
 | `status_entity` | string | — | Entity whose state is shown as text above temperature |
 | `show_power_toggle` | boolean | `true` | Show power on/off button |
 | `show_preset_indicator` | boolean | `true` | Show preset mode icon |
-| `pending` | number | `3` | Seconds before committing temperature change |
+| `pending` | number | `3` | Seconds without a touch before the dial leaves edit mode ([details](#when-a-change-reaches-home-assistant)) |
 
 ### Advanced Options (YAML only)
 

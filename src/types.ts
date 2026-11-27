@@ -17,7 +17,7 @@ export interface ThermostatCardConfig {
   theme?: string;
   // Dial behavior
   step?: number;
-  pending?: number; // seconds before committing temperature change
+  pending?: number; // seconds without interaction before the dial leaves edit mode
   idle_zone?: number; // minimum gap between low/high in dual mode
   // Visual options
   diameter?: number;
